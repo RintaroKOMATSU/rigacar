@@ -26,10 +26,11 @@ import re
 from math import inf
 from rna_prop_ui import rna_idprop_ui_create
 
-CUSTOM_SHAPE_LAYER = 13
-MCH_BONE_EXTENSION_LAYER = 14
-DEF_BONE_LAYER = 15
-MCH_BONE_LAYER = 31
+# Bone collections hidden by default in the generated rig
+CUSTOM_SHAPE_COLLECTION = 'Custom shapes'
+MCH_BONE_EXTENSION_COLLECTION = 'Mechanism extension'
+DEF_BONE_COLLECTION = 'Deformation'
+MCH_BONE_COLLECTION = 'Mechanism'
 
 
 def deselect_edit_bones(ob):
@@ -37,6 +38,19 @@ def deselect_edit_bones(ob):
         b.select = False
         b.select_head = False
         b.select_tail = False
+
+
+def set_driver_factor(fcurve, factor=1.0):
+    """
+    Makes the driven property equal to the driver value multiplied by factor.
+
+    Since Blender 5.0, driver_add() creates two keyframes instead of
+    a generator modifier.
+    """
+    fmod = fcurve.modifiers[0] if fcurve.modifiers else fcurve.modifiers.new('GENERATOR')
+    fmod.mode = 'POLYNOMIAL'
+    fmod.poly_order = 1
+    fmod.coefficients = (0, factor)
 
 
 def create_constraint_influence_driver(ob, cns, driver_data_path, base_influence=1.0):
@@ -52,15 +66,12 @@ def create_constraint_influence_driver(ob, cns, driver_data_path, base_influence
     targ.id = ob
     targ.data_path = driver_data_path
 
-    if base_influence != 1.0:
-        fmod = fcurve.modifiers[0]
-        fmod.mode = 'POLYNOMIAL'
-        fmod.poly_order = 1
-        fmod.coefficients = (0, base_influence)
+    set_driver_factor(fcurve, base_influence)
 
 
 def create_rotation_euler_x_driver(ob, bone, driver_data_path):
     fcurve = bone.driver_add('rotation_euler', 0)
+    set_driver_factor(fcurve)
     drv = fcurve.driver
     drv.type = 'AVERAGE'
     var = drv.variables.new()
@@ -75,6 +86,7 @@ def create_rotation_euler_x_driver(ob, bone, driver_data_path):
 
 def create_translation_x_driver(ob, bone, driver_data_path):
     fcurve = bone.driver_add('location', 0)
+    set_driver_factor(fcurve)
     drv = fcurve.driver
     drv.type = 'AVERAGE'
     var = drv.variables.new()
@@ -88,12 +100,20 @@ def create_translation_x_driver(ob, bone, driver_data_path):
 
 
 def create_bone_group(pose, group_name, color_set, bone_names):
-    group = pose.bone_groups.new(name=group_name)
-    group.color_set = color_set
+    """Puts bones in their own visible bone collection and gives them a color."""
+    collection = pose.id_data.data.collections.new(group_name)
     for bone_name in bone_names:
         bone = pose.bones.get(bone_name)
         if bone is not None:
-            bone.bone_group = group
+            collection.assign(bone)
+            bone.color.palette = color_set
+
+
+def move_bone_to_collections(bone, *collections):
+    for collection in tuple(bone.collections):
+        collection.unassign(bone)
+    for collection in collections:
+        collection.assign(bone)
 
 
 def name_range(prefix, nb=1000):
@@ -116,35 +136,36 @@ def define_custom_property(target, name, value, description=None, overridable=Tr
     rna_idprop_ui_create(target, name, default=value, description=description, overridable=overridable, min=-inf, max=inf)
 
 
-def dispatch_bones_to_armature_layers(ob):
+def dispatch_bones_to_collections(ob):
+    """Moves the bones the user should not animate to hidden bone collections."""
     re_mch_bone = re.compile(r'^MCH-Wheel(Brake)?\.(Ft|Bk)\.[LR](\.\d+)?$')
-    default_visible_layers = [False] * 32
+
+    def new_hidden_collection(name):
+        collection = ob.data.collections.new(name)
+        collection.is_visible = False
+        return collection
+
+    custom_shape_collection = new_hidden_collection(CUSTOM_SHAPE_COLLECTION)
+    mch_extension_collection = new_hidden_collection(MCH_BONE_EXTENSION_COLLECTION)
+    def_collection = new_hidden_collection(DEF_BONE_COLLECTION)
+    mch_collection = new_hidden_collection(MCH_BONE_COLLECTION)
 
     for b in ob.data.bones:
-        layers = [False] * 32
         if b.name.startswith('DEF-'):
-            layers[DEF_BONE_LAYER] = True
+            move_bone_to_collections(b, def_collection)
         elif b.name.startswith('MCH-'):
-            layers[MCH_BONE_LAYER] = True
             if b.name in ('MCH-Body', 'MCH-Steering') or re_mch_bone.match(b.name):
-                layers[MCH_BONE_EXTENSION_LAYER] = True
-        else:
-            layer_num = ob.pose.bones[b.name].bone_group_index
-            layers[layer_num] = True
-            default_visible_layers[layer_num] = True
-        b.layers = layers
+                move_bone_to_collections(b, mch_collection, mch_extension_collection)
+            else:
+                move_bone_to_collections(b, mch_collection)
 
-    ob.data.layers = default_visible_layers
-
-    shape_bone_layers = [False] * 32
-    shape_bone_layers[CUSTOM_SHAPE_LAYER] = True
     for b in ob.pose.bones:
         if b.custom_shape:
             if b.custom_shape_transform:
-                ob.pose.bones[b.custom_shape_transform.name].custom_shape = b.custom_shape
-                ob.data.bones[b.custom_shape_transform.name].layers = shape_bone_layers
+                b.custom_shape_transform.custom_shape = b.custom_shape
+                move_bone_to_collections(b.custom_shape_transform.bone, custom_shape_collection)
             else:
-                ob.data.bones[b.name].layers[CUSTOM_SHAPE_LAYER] = True
+                custom_shape_collection.assign(b)
 
 
 class NameSuffix(object):
@@ -435,8 +456,9 @@ def generate_constraint_on_wheel_brake_bone(wheel_brake_pose_bone, wheel_pose_bo
     wheel_brake_pose_bone.lock_scale = (True, False, False)
     wheel_brake_pose_bone.custom_shape = get_widget('WGT-CarRig.WheelBrake')
     wheel_brake_pose_bone.bone.show_wire = True
-    wheel_brake_pose_bone.bone_group = wheel_pose_bone.bone_group
-    wheel_brake_pose_bone.bone.layers = wheel_pose_bone.bone.layers
+    wheel_brake_pose_bone.color.palette = wheel_pose_bone.color.palette
+    for collection in wheel_pose_bone.bone.collections:
+        collection.assign(wheel_brake_pose_bone)
 
     cns = wheel_brake_pose_bone.constraints.new('LIMIT_SCALE')
     cns.name = 'Brakes'
@@ -493,7 +515,7 @@ class ArmatureGenerator(object):
             self.ob.display_type = 'WIRE'
 
             self.generate_bone_groups()
-            dispatch_bones_to_armature_layers(self.ob)
+            dispatch_bones_to_collections(self.ob)
         finally:
             self.ob.location += location
 
@@ -1132,6 +1154,7 @@ class ArmatureGenerator(object):
         mch_ground_sensor = pose.bones.get(wheel_dimension.name('MCH-GroundSensor'))
         if mch_ground_sensor is not None:
             fcurve = mch_ground_sensor.driver_add('location', 2)
+            set_driver_factor(fcurve)
             drv = fcurve.driver
             drv.type = 'MAX'
 

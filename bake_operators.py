@@ -23,6 +23,7 @@ import mathutils
 import math
 import itertools
 import re
+from bpy_extras import anim_utils
 
 
 def cursor(cursor_mode):
@@ -73,20 +74,38 @@ def find_wheelbrake_bone(bones, position, side, index):
     return bones.get(backward_compatible_bone_name)
 
 
+def get_channelbag(ob):
+    """Returns the F-Curves container of the action used by ob or None."""
+    animation_data = ob.animation_data
+    if animation_data is None:
+        return None
+    return anim_utils.action_get_channelbag_for_slot(animation_data.action, animation_data.action_slot)
+
+
+def ensure_channelbag(ob):
+    """Same as get_channelbag but creates the action and its slot if needed."""
+    animation_data = ob.animation_data_create()
+    if animation_data.action is None:
+        animation_data.action = bpy.data.actions.new("%sAction" % ob.name)
+    if animation_data.action_slot is None:
+        animation_data.action_slot = animation_data.action.slots.new(ob.id_type, ob.name)
+    return anim_utils.action_ensure_channelbag_for_slot(animation_data.action, animation_data.action_slot)
+
+
 def clear_property_animation(context, property_name, remove_keyframes=True):
-    if remove_keyframes and context.object.animation_data and context.object.animation_data.action:
-        fcurve_datapath = '["%s"]' % property_name
-        action = context.object.animation_data.action
-        fcurve = action.fcurves.find(fcurve_datapath)
+    channelbag = get_channelbag(context.object)
+    if remove_keyframes and channelbag is not None:
+        fcurve = channelbag.fcurves.find('["%s"]' % property_name)
         if fcurve is not None:
-            action.fcurves.remove(fcurve)
+            channelbag.fcurves.remove(fcurve)
     context.object[property_name] = .0
+    # Changing a custom property from Python does not update the drivers.
+    context.object.update_tag()
 
 
 def create_property_animation(context, property_name):
-    action = context.object.animation_data.action
-    fcurve_datapath = '["%s"]' % property_name
-    return action.fcurves.new(fcurve_datapath, index=0, action_group='Wheels rotation')
+    channelbag = ensure_channelbag(context.object)
+    return channelbag.fcurves.new('["%s"]' % property_name, index=0, group_name='Wheels rotation')
 
 
 class FCurvesEvaluator(object):
@@ -154,10 +173,7 @@ class BakingOperator(object):
                 context.object.mode in ('POSE', 'OBJECT'))
 
     def invoke(self, context, event):
-        if context.object.animation_data is None:
-            context.object.animation_data_create()
-        if context.object.animation_data.action is None:
-            context.object.animation_data.action = bpy.data.actions.new("%sAction" % context.object.name)
+        ensure_channelbag(context.object)
 
         action = context.object.animation_data.action
         self.frame_start = int(action.frame_range[0])
@@ -172,64 +188,80 @@ class BakingOperator(object):
         self.layout.prop(self, 'frame_end')
         self.layout.prop(self, 'keyframe_tolerance')
 
-    def _create_euler_evaluator(self, action, source_bone):
+    def _create_euler_evaluator(self, channelbag, source_bone):
         fcurve_name = 'pose.bones["%s"].rotation_euler' % source_bone.name
-        fc_root_rot = [action.fcurves.find(fcurve_name, index=i) for i in range(3)]
+        fc_root_rot = [channelbag.fcurves.find(fcurve_name, index=i) for i in range(3)]
         return EulerToQuaternionFCurvesEvaluator(FCurvesEvaluator(fc_root_rot, default_value=(.0, .0, .0)))
 
-    def _create_quaternion_evaluator(self, action, source_bone):
+    def _create_quaternion_evaluator(self, channelbag, source_bone):
         fcurve_name = 'pose.bones["%s"].rotation_quaternion' % source_bone.name
-        fc_root_rot = [action.fcurves.find(fcurve_name, index=i) for i in range(4)]
+        fc_root_rot = [channelbag.fcurves.find(fcurve_name, index=i) for i in range(4)]
         return QuaternionFCurvesEvaluator(FCurvesEvaluator(fc_root_rot, default_value=(1.0, .0, .0, .0)))
 
-    def _create_location_evaluator(self, action, source_bone):
+    def _create_location_evaluator(self, channelbag, source_bone):
         fcurve_name = 'pose.bones["%s"].location' % source_bone.name
-        fc_root_loc = [action.fcurves.find(fcurve_name, index=i) for i in range(3)]
+        fc_root_loc = [channelbag.fcurves.find(fcurve_name, index=i) for i in range(3)]
         return VectorFCurvesEvaluator(FCurvesEvaluator(fc_root_loc, default_value=(.0, .0, .0)))
 
-    def _create_scale_evaluator(self, action, source_bone):
+    def _create_scale_evaluator(self, channelbag, source_bone):
         fcurve_name = 'pose.bones["%s"].scale' % source_bone.name
-        fc_root_loc = [action.fcurves.find(fcurve_name, index=i) for i in range(3)]
+        fc_root_loc = [channelbag.fcurves.find(fcurve_name, index=i) for i in range(3)]
         return VectorFCurvesEvaluator(FCurvesEvaluator(fc_root_loc, default_value=(1.0, 1.0, 1.0)))
 
     def _bake_action(self, context, *source_bones):
-        action = context.object.animation_data.action
-        nla_tweak_mode = context.object.animation_data.use_tweak_mode if hasattr(context.object.animation_data, 'use_tweak_mode') else False
+        """
+        Bakes the final transformation of source_bones in a new action.
+
+        Baked bones are in hidden bone collections. That's why nla.bake can't
+        be used here: it ignores bones which are not visible.
+        """
+        ob = context.object
+        animation_data = ob.animation_data_create()
 
         # saving context
-        selected_bones = [b for b in context.object.data.bones if b.select]
-        mode = context.object.mode
+        nla_tweak_mode = animation_data.use_tweak_mode
+        action = animation_data.action_tweak_storage if nla_tweak_mode else animation_data.action
+        action_slot = None if nla_tweak_mode else animation_data.action_slot
+        action_blend_type = animation_data.action_blend_type
+        selected_bones = [b for b in ob.pose.bones if b.select]
         for b in selected_bones:
             b.select = False
 
-        bpy.ops.object.mode_set(mode='OBJECT')
-        source_bones_matrix_basis = []
-        for source_bone in source_bones:
-            source_bones_matrix_basis.append(context.object.pose.bones[source_bone.name].matrix_basis.copy())
-            source_bone.select = True
+        source_pose_bones = [ob.pose.bones[b.name] for b in source_bones]
+        source_bones_matrix_basis = [b.matrix_basis.copy() for b in source_pose_bones]
+        for b in source_pose_bones:
+            b.select = True
 
-        # Blender 2.81 : Another hack for another bug in the bake operator
-        # removing from the selection objects which are not the current one
-        for obj in context.selected_objects:
-            if obj is not context.object:
-                obj.select_set(state=False)
-
-        bpy.ops.nla.bake(frame_start=self.frame_start, frame_end=self.frame_end, only_selected=True, bake_types={'POSE'}, visual_keying=True)
-        baked_action = context.object.animation_data.action
+        baked_action = anim_utils.bake_action(ob,
+                                              action=None,
+                                              frames=range(self.frame_start, self.frame_end + 1),
+                                              bake_options=anim_utils.BakeOptions(
+                                                  only_selected=True,
+                                                  do_pose=True,
+                                                  do_object=False,
+                                                  do_visual_keying=True,
+                                                  do_constraint_clear=False,
+                                                  do_parents_clear=False,
+                                                  do_clean=False,
+                                                  do_location=True,
+                                                  do_rotation=True,
+                                                  do_scale=True,
+                                                  do_bbone=False,
+                                                  do_custom_props=False))
 
         # restoring context
-        for source_bone, matrix_basis in zip(source_bones, source_bones_matrix_basis):
-            context.object.pose.bones[source_bone.name].matrix_basis = matrix_basis
-            source_bone.select = False
+        for b, matrix_basis in zip(source_pose_bones, source_bones_matrix_basis):
+            b.matrix_basis = matrix_basis
+            b.select = False
         for b in selected_bones:
             b.select = True
 
-        bpy.ops.object.mode_set(mode=mode)
-
+        animation_data.action = action
+        if action_slot is not None:
+            animation_data.action_slot = action_slot
+        animation_data.action_blend_type = action_blend_type
         if nla_tweak_mode:
-            context.object.animation_data.use_tweak_mode = nla_tweak_mode
-        else:
-            context.object.animation_data.action = action
+            animation_data.use_tweak_mode = True
 
         return baked_action
 
@@ -263,15 +295,16 @@ class ANIM_OT_carWheelsRotationBake(bpy.types.Operator, BakingOperator):
         baked_action = self._bake_action(context, *bones)
 
         try:
+            channelbag = anim_utils.action_get_channelbag_for_slot(baked_action, baked_action.slots[0])
             for wheel_bone, brake_bone in zip(wheel_bones, brake_bones):
-                self._bake_wheel_rotation(context, baked_action, wheel_bone, brake_bone)
+                self._bake_wheel_rotation(context, channelbag, wheel_bone, brake_bone)
         finally:
             bpy.data.actions.remove(baked_action)
 
-    def _evaluate_distance_per_frame(self, action, bone, brake_bone):
-        loc_evaluator = self._create_location_evaluator(action, bone)
-        rot_evaluator = self._create_euler_evaluator(action, bone)
-        brake_evaluator = self._create_scale_evaluator(action, brake_bone)
+    def _evaluate_distance_per_frame(self, channelbag, bone, brake_bone):
+        loc_evaluator = self._create_location_evaluator(channelbag, bone)
+        rot_evaluator = self._create_euler_evaluator(channelbag, bone)
+        brake_evaluator = self._create_scale_evaluator(channelbag, brake_bone)
 
         radius = bone.length if bone.length > .0 else 1.0
         bone_init_vector = (bone.head_local - bone.tail_local).normalized()
@@ -299,10 +332,10 @@ class ANIM_OT_carWheelsRotationBake(bpy.types.Operator, BakingOperator):
             prev_pos = pos
         yield self.frame_end, distance
 
-    def _bake_wheel_rotation(self, context, baked_action, bone, brake_bone):
+    def _bake_wheel_rotation(self, context, channelbag, bone, brake_bone):
         fc_rot = create_property_animation(context, bone.name.replace('MCH-', ''))
 
-        for f, distance in self._evaluate_distance_per_frame(baked_action, bone, brake_bone):
+        for f, distance in self._evaluate_distance_per_frame(channelbag, bone, brake_bone):
             kf = fc_rot.keyframe_points.insert(f, distance)
             kf.interpolation = 'LINEAR'
             kf.type = 'JITTER'
@@ -333,9 +366,9 @@ class ANIM_OT_carSteeringBake(bpy.types.Operator, BakingOperator):
                 self._bake_steering_rotation(context, bone_offset, mch_steering_rotation)
         return {'FINISHED'}
 
-    def _evaluate_rotation_per_frame(self, action, bone_offset, bone):
-        loc_evaluator = self._create_location_evaluator(action, bone)
-        rot_evaluator = self._create_quaternion_evaluator(action, bone)
+    def _evaluate_rotation_per_frame(self, channelbag, bone_offset, bone):
+        loc_evaluator = self._create_location_evaluator(channelbag, bone)
+        rot_evaluator = self._create_quaternion_evaluator(channelbag, bone)
 
         distance_threshold = pow(bone_offset * max(self.keyframe_tolerance, .001), 2)
         steering_threshold = bone_offset * self.keyframe_tolerance * .1
@@ -377,15 +410,16 @@ class ANIM_OT_carSteeringBake(bpy.types.Operator, BakingOperator):
         clear_property_animation(context, 'Steering.rotation')
         fix_old_steering_rotation(context.object)
         fc_rot = create_property_animation(context, 'Steering.rotation')
-        action = self._bake_action(context, bone)
+        baked_action = self._bake_action(context, bone)
 
         try:
-            for f, steering_pos in self._evaluate_rotation_per_frame(action, bone_offset, bone):
+            channelbag = anim_utils.action_get_channelbag_for_slot(baked_action, baked_action.slots[0])
+            for f, steering_pos in self._evaluate_rotation_per_frame(channelbag, bone_offset, bone):
                 kf = fc_rot.keyframe_points.insert(f, steering_pos)
                 kf.type = 'JITTER'
                 kf.interpolation = 'LINEAR'
         finally:
-            bpy.data.actions.remove(action)
+            bpy.data.actions.remove(baked_action)
 
 
 class ANIM_OT_carClearSteeringWheelsRotation(bpy.types.Operator):

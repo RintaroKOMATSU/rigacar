@@ -21,11 +21,11 @@
 bl_info = {
     "name": "Rigacar (Generates Car Rig)",
     "author": "David Gayerie",
-    "version": (7, 1),
-    "blender": (2, 83, 0),
+    "version": (7, 2),
+    "blender": (5, 0, 0),
     "location": "View3D > Add > Armature",
     "description": "Adds a deformation rig for vehicules, generates animation rig and bake wheels animation.",
-    "wiki_url": "http://digicreatures.net/articles/rigacar.html",
+    "doc_url": "http://digicreatures.net/articles/rigacar.html",
     "tracker_url": "https://github.com/digicreatures/rigacar/issues",
     "category": "Rigging"}
 
@@ -61,7 +61,7 @@ def enumerate_ground_sensors(bones):
 
 class RIGACAR_PT_mixin:
 
-    def __init__(self):
+    def init_layout(self):
         self.layout.use_property_split = True
         self.layout.use_property_decorate = False
 
@@ -117,6 +117,7 @@ class RIGACAR_PT_rigProperties(bpy.types.Panel, RIGACAR_PT_mixin):
         return RIGACAR_PT_mixin.is_car_rig(context)
 
     def draw(self, context):
+        self.init_layout()
         if RIGACAR_PT_mixin.is_car_rig_generated(context):
             self.display_rig_props_section(context)
             self.layout.separator()
@@ -138,6 +139,7 @@ class RIGACAR_PT_groundSensorsProperties(bpy.types.Panel, RIGACAR_PT_mixin):
         return RIGACAR_PT_mixin.is_car_rig_generated(context)
 
     def draw(self, context):
+        self.init_layout()
         self.display_ground_sensors_section(context)
 
 
@@ -152,6 +154,7 @@ class RIGACAR_PT_animationRigView(bpy.types.Panel, RIGACAR_PT_mixin):
         return RIGACAR_PT_mixin.is_car_rig(context)
 
     def draw(self, context):
+        self.init_layout()
         if RIGACAR_PT_mixin.is_car_rig_generated(context):
             self.display_rig_props_section(context)
         else:
@@ -169,6 +172,7 @@ class RIGACAR_PT_wheelsAnimationView(bpy.types.Panel, RIGACAR_PT_mixin):
         return RIGACAR_PT_mixin.is_car_rig_generated(context)
 
     def draw(self, context):
+        self.init_layout()
         self.display_bake_section(context)
 
 
@@ -184,6 +188,7 @@ class RIGACAR_PT_groundSensorsView(bpy.types.Panel, RIGACAR_PT_mixin):
         return RIGACAR_PT_mixin.is_car_rig_generated(context)
 
     def draw(self, context):
+        self.init_layout()
         self.display_ground_sensors_section(context)
 
 
